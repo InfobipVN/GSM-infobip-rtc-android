@@ -1,0 +1,35 @@
+*.iml
+.gradle/
+local.properties
+**/local.properties
+/.idea/
+.DS_Store
+/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+bin/
+gen/
+out/
+.kotlin/
+.env
+*.jks
+*.keystore
+secring.gpg
+*.asc
+example/google-services.json
+example/build/
+**/google-services.json
+
+# Maven Central publish tooling + local coords (keep out of git)
+/scripts/
+/maven-central.local.properties
+
+# JVM crash / replay dumps
+hs_err_pid*.log
+replay_pid*.log
