@@ -446,6 +446,7 @@ private fun handleIncomingCallIntent(intent: Intent) {
 ## Integration notes / common pitfalls
 
 - **Tokens**: must come from your backend; the SDK does not embed Infobip API keys. `tokenProvider` is optional; without it, keep calling `registerSubscriber` / `updateToken` with a valid token before placing or receiving calls.
+- **Switching tokens**: after `updateToken(newToken)`, the next `startOutgoingCall` reconnects with the new token if the open connection used another one (adds a short delay to that call only). `updateToken` itself does not reconnect; call `registerForIncomingCalls()` if incoming calls must use the new token right away.
 - **AGP compatibility**: AGP 8.x is supported directly. On AGP 9+, set `android.uniquePackageNames=false` in `gradle.properties` because Infobip RTC dependencies currently share a namespace.
 - **FCM**: the SDK does not register a `FirebaseMessagingService`; forward call push and token refreshes from your service via `InfobipUiSdkFcmDelegate`.
 - **Logout**: always `await` `clearSubscriber()` on logout / force logout (pass `identity` / `token` when the cache may be empty). The RTC connection is disconnected and the local incoming-calls gate is cleared immediately; Infobip push disable is awaited and retried if it fails. Then `registerSubscriber` + `registerForIncomingCalls()` again. Each `registerSubscriber` also force-clears any previous Infobip registration before installing the new one.

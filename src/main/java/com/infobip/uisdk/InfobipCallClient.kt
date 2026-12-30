@@ -34,7 +34,13 @@ interface InfobipCallClient {
         token: String,
     )
 
-    /** Replace the cached subscriber token (e.g. after refresh). */
+    /**
+     * Replace the cached subscriber token (e.g. after refresh, or to switch to a token with
+     * different permissions).
+     *
+     * Does not touch the open connection or an ongoing call. The next [startOutgoingCall]
+     * reconnects with this token first when the connection was opened with another one.
+     */
     fun updateToken(token: String)
 
     /**
@@ -79,6 +85,8 @@ interface InfobipCallClient {
      * [destinationDisplayName] is shown on the outgoing call UI for the callee.
      * [customData] is forwarded to the callee and will be available in the incoming call event
      * (e.g. to pass `userName` / `avatarUrl`).
+     *
+     * Returns failure when the call was not placed, including when it was hung up first.
      */
     suspend fun startOutgoingCall(
         destinationIdentity: String,

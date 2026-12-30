@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Outgoing calls after `updateToken()` / `registerSubscriber()` now use the new token's permissions: a connection opened with a previous token is closed and reopened before the call (previously Infobip RTC kept using the old token while connected, e.g. rejecting calls after switching from a receive-only token)
+
 ## [1.1.1] - 2026-12-01
 
 ### Fixed

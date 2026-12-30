@@ -37,6 +37,8 @@ import com.infobip.webrtc.sdk.api.event.call.RemoteDisconnectedEvent
 import com.infobip.webrtc.sdk.api.event.call.RemoteReconnectedEvent
 import com.infobip.webrtc.sdk.api.event.listener.IncomingCallEventListener
 import com.infobip.webrtc.sdk.api.event.listener.WebrtcCallEventListener
+import com.infobip.webrtc.sdk.api.exception.ExpiredTokenException
+import com.infobip.webrtc.sdk.api.exception.InvalidTokenException
 import com.infobip.webrtc.sdk.api.model.ErrorCode
 import com.infobip.webrtc.sdk.api.model.device.AudioDevice
 import com.infobip.webrtc.sdk.api.model.device.AudioDeviceType
@@ -47,6 +49,7 @@ import com.infobip.webrtc.sdk.api.request.CallWebrtcRequest
 import com.infobip.webrtc.sdk.impl.DefaultInfobipRTC
 import com.infobip.webrtc.sdk.impl.event.listener.DefaultWebrtcCallEventListener
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -55,6 +58,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -93,6 +97,12 @@ internal class InfobipRtcCallRepository(
      * newer [registerSubscriber] that ran while Infobip disable was in flight.
      */
     private val subscriberStateLock = Any()
+
+    /** Keeps outgoing calls from reusing a socket opened with a previous token. */
+    private val connectionTokenGuard = ActiveConnectionTokenGuard(
+        isConnected = ::isRtcConnected,
+        disconnect = ::disconnectActiveConnection,
+    )
 
     /** Bumped on every [registerSubscriber]; compared when applying unregister success. */
     private var subscriberGeneration: Int = 0
@@ -475,6 +485,9 @@ internal class InfobipRtcCallRepository(
             appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
         }.getOrNull().orEmpty().ifBlank { "unknown" }
 
+    private fun isRtcConnected(): Boolean =
+        (infobipRtc as? DefaultInfobipRTC)?.isConnected == true
+
     // Uses impl DefaultInfobipRTC.disconnect(); not exposed on public InfobipRTC.
     private fun disconnectActiveConnection() {
         runCatching {
@@ -806,6 +819,7 @@ internal class InfobipRtcCallRepository(
                 delay(RECONNECT_DELAY_MS)
             }
             Log.i(TAG, "Connecting InfobipRTC active connection (identity=$identity)")
+            connectionTokenGuard.onConnecting(token)
             reconnectActiveConnection(defaultRtc, token)
             waitUntilActiveConnectionConnected(defaultRtc)
             bindIncomingCallListener(defaultRtc)
@@ -815,6 +829,7 @@ internal class InfobipRtcCallRepository(
                     " (identity=$identity, isConnected=${defaultRtc.isConnected})",
             )
         } else {
+            connectionTokenGuard.onConnecting(token)
             rtc.registerForActiveConnection(token, appContext, incomingCallEventListener)
         }
     }
@@ -983,14 +998,51 @@ internal class InfobipRtcCallRepository(
         )
     }
 
+    /** The outgoing call was hung up, or replaced by another session, before it was placed. */
+    private class OutgoingCallAbortedException :
+        IllegalStateException("The call was cancelled.")
+
+    private fun ensureOutgoingCallNotAborted(sessionId: String) {
+        val current = _activeSession.value
+        if (current?.id != sessionId || current.state == CallState.Failed) {
+            throw OutgoingCallAbortedException()
+        }
+    }
+
+    /**
+     * Reopens the socket when it was closed for an outgoing call that was then not placed.
+     * Without it, Infobip RTC would not deliver incoming calls (it ignores call pushes once
+     * registered for an active connection).
+     */
+    private suspend fun reopenConnectionIfNeeded() {
+        if (!connectionTokenGuard.needsReopen) return
+        withContext(NonCancellable) {
+            delay(RECONNECT_DELAY_MS)
+            // Another call, a registration or a logout may have taken over meanwhile.
+            if (
+                !connectionTokenGuard.needsReopen ||
+                !IncomingCallsEnabledStore.isEnabled(appContext)
+            ) {
+                return@withContext
+            }
+            val rtc = infobipRtc as? DefaultInfobipRTC ?: return@withContext
+            val token = synchronized(subscriberStateLock) { cachedToken }
+            if (token == null || !isActiveConnectionRtc(rtc) || rtc.isConnected) return@withContext
+
+            Log.i(TAG, "Reopening connection: outgoing call was not placed")
+            connectionTokenGuard.onConnecting(token)
+            runCatching { reconnectActiveConnection(rtc, token) }
+                .onFailure { error -> Log.w(TAG, "Failed to reopen connection", error) }
+        }
+    }
+
     private suspend fun placeOutgoingCall(
-        callerIdentity: String,
+        sessionId: String,
         destinationIdentity: String,
         customData: Map<String, String>,
         destinationDisplayName: String? = null,
     ): CallSession {
         val token = obtainSubscriberToken()
-        val sessionId = UUID.randomUUID().toString()
         val session = CallSession(
             id = sessionId,
             type = CallType.FreeCall,
@@ -1002,6 +1054,23 @@ internal class InfobipRtcCallRepository(
         )
         localHangupRequested = false
         _activeSession.value = session
+
+        try {
+            if (connectionTokenGuard.closeIfStale(token)) {
+                Log.i(TAG, "Closed connection opened with a previous token before calling")
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: IllegalStateException) {
+            // Do not let the retry place a call the user no longer wants.
+            ensureOutgoingCallNotAborted(sessionId)
+            throw error
+        }
+        // The user may have hung up (or logged out) while the stale socket was closing.
+        ensureOutgoingCallNotAborted(sessionId)
+        // Mute / speaker may have been toggled while there was no call to apply them to.
+        val requested = _activeSession.value ?: session
+
         // Start here so custom outgoing UIs (not only OutgoingCallScreen) hear ringback.
         OutgoingCallWaitingRingtonePlayer.start(appContext)
 
@@ -1012,17 +1081,24 @@ internal class InfobipRtcCallRepository(
             destinationIdentity,
             createCallEventListener("outgoing") { outboundCallRef[0] },
         )
-        outboundCallRef[0] = if (customData.isNotEmpty()) {
-            val options = WebrtcCallOptions.builder()
-                .customData(customData)
-                .build()
-            infobipRtc.callWebrtc(callWebrtcRequest, options)
-        } else {
-            infobipRtc.callWebrtc(callWebrtcRequest)
-        }
+        // Start muted through the options: mute() throws until the call media is set up.
+        val options = WebrtcCallOptions.builder()
+            .audio(!requested.isMuted)
+            .customData(customData)
+            .build()
+        // Without an open socket, callWebrtc() opens one with this token.
+        val opensConnection = !isRtcConnected()
+        outboundCallRef[0] = infobipRtc.callWebrtc(callWebrtcRequest, options)
+        if (opensConnection) connectionTokenGuard.onConnecting(token)
         activeCall = outboundCallRef[0]
-        outboundCallRef[0]?.let(::attachNetworkQualityListeners)
-        return session
+        outboundCallRef[0]?.let { call ->
+            attachNetworkQualityListeners(call)
+            if (requested.isSpeakerOn) {
+                runCatching { call.speakerphone(true) }
+                    .onFailure { error -> Log.w(TAG, "Failed to turn the speaker on", error) }
+            }
+        }
+        return _activeSession.value?.takeIf { it.id == sessionId } ?: session
     }
 
     suspend fun startOutgoingCall(
@@ -1049,6 +1125,7 @@ internal class InfobipRtcCallRepository(
         lastOutgoingDestination = calleeIdentity
         lastOutgoingCustomData = customData
         lastOutgoingDisplayName = calleeDisplayName
+        val sessionId = UUID.randomUUID().toString()
 
         return runCatching {
             disconnectExistingSession(clearActiveSession = false)
@@ -1058,18 +1135,35 @@ internal class InfobipRtcCallRepository(
                 registeredIdentity = null
                 invalidateCachedTokenForRefresh()
             }
-            placeOutgoingCall(callerIdentity, calleeIdentity, customData, calleeDisplayName)
+            placeOutgoingCall(sessionId, calleeIdentity, customData, calleeDisplayName)
         }.recoverCatching { error ->
-            if (error is CancellationException) throw error
+            if (error is CancellationException || error is OutgoingCallAbortedException) throw error
+            val wasPublished = _activeSession.value?.id == sessionId
             disconnectExistingSession(clearActiveSession = false)
             registeredIdentity = null
-            invalidateCachedTokenForRefresh()
+            // A new token cannot fix e.g. a missing permission, and would needlessly close
+            // the connection opened with the current one.
+            if (error is ExpiredTokenException || error is InvalidTokenException) {
+                invalidateCachedTokenForRefresh()
+            }
             delay(RECONNECT_DELAY_MS)
-            placeOutgoingCall(callerIdentity, calleeIdentity, customData, calleeDisplayName)
+            if (wasPublished) ensureOutgoingCallNotAborted(sessionId)
+            placeOutgoingCall(sessionId, calleeIdentity, customData, calleeDisplayName)
         }.onFailure { error ->
+            when (error) {
+                // Keep the hung-up session, or the one that replaced it, for the UI.
+                is OutgoingCallAbortedException -> Unit
+                is CancellationException -> _activeSession.update { current ->
+                    current?.takeIf { it.id != sessionId }
+                }
+                else -> {
+                    OutgoingCallWaitingRingtonePlayer.stop()
+                    activeCall = null
+                    _activeSession.value = null
+                }
+            }
+            reopenConnectionIfNeeded()
             if (error is CancellationException) throw error
-            activeCall = null
-            _activeSession.value = null
         }
     }
 
