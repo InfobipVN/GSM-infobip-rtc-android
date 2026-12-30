@@ -7,9 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-30
+
 ### Fixed
 
 - Outgoing calls after `updateToken()` / `registerSubscriber()` now use the new token's permissions: a connection opened with a previous token is closed and reopened before the call (previously Infobip RTC kept using the old token while connected, e.g. rejecting calls after switching from a receive-only token)
+- `startOutgoingCall()` returns failure when the call is hung up or replaced before it is placed, and no longer retries it
+- Outgoing-call retries request a new token from `tokenProvider` only when the current one is expired or invalid
+- Outgoing ringback tone stops when the call cannot be placed
 
 ## [1.1.1] - 2026-12-01
 

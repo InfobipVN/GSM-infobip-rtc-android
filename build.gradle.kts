@@ -19,6 +19,15 @@ if (mavenCentralLocalProps.exists()) {
 }
 
 mavenPublishing {
+    // The plugin reads GROUP / VERSION_NAME when applied, before the local file above is loaded.
+    if (mavenCentralLocalProps.exists()) {
+        coordinates(
+            groupId = extra["GROUP"].toString(),
+            artifactId = extra["POM_ARTIFACT_ID"].toString(),
+            version = extra["VERSION_NAME"].toString(),
+        )
+    }
+
     // Upload to Central Portal; click Publish manually in the UI (safer for first release)
     publishToMavenCentral()
     signAllPublications()
@@ -83,4 +92,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.1")
 }

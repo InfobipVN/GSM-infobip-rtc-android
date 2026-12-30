@@ -18,7 +18,7 @@ Add the dependency to your app module (Maven Central):
 
 ```kotlin
 dependencies {
-    implementation("io.github.infobipvn:infobip-ui-sdk:1.1.1")
+    implementation("io.github.infobipvn:infobip-ui-sdk:1.1.2")
 }
 ```
 
